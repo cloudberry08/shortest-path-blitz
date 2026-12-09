@@ -6,6 +6,7 @@ source, stopping as soon as that source's targets are all settled.  When
 every edge weight is tiny (<= 4) a bucket (Dial) queue replaces the heap.
 Exact Python ints throughout: answers can pass 2**53.
 """
+import gc
 import os
 from heapq import heappush, heappop
 from operator import itemgetter
@@ -36,6 +37,118 @@ def _dijkstra_heap(adj, dist, touched, src, targets):
                 dist[v] = nd
                 touched.append(v)
                 push(heap, (nd, v))
+
+
+def _dijkstra_pack(adj, dist, touched, src, targets, shift):
+    """Packed-key heap Dijkstra: one int (d << shift) | u per entry.
+    Only used when the packed key provably stays a short int."""
+    mask = (1 << shift) - 1
+    remaining = len(targets)
+    dist[src] = 0
+    touched.append(src)
+    heap = [src]
+    push = heappush
+    pop = heappop
+    while heap:
+        x = pop(heap)
+        d = x >> shift
+        u = x & mask
+        if d != dist[u]:
+            continue
+        if u in targets:
+            remaining -= 1
+            if remaining == 0:
+                return
+        for v, w in adj[u]:
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                touched.append(v)
+                push(heap, (nd << shift) | v)
+
+
+def _dijkstra_heap_sink(adj, dist, touched, sink_best, sink_touched,
+                        is_sink, src, targets, sink_targets):
+    """Heap Dijkstra over internal (out-degree > 0) nodes only.  Sink nodes
+    never enter the heap: a sink target t is answered from sink_best[t],
+    which is final once the smallest unsettled internal distance is >= it
+    (any path to t must end with an edge from an internal node)."""
+    remaining = len(targets)
+    rem_sink = len(sink_targets)
+    dist[src] = 0
+    touched.append(src)
+    heap = [(0, src)]
+    sheap = []
+    settled_sink = set()
+    push = heappush
+    pop = heappop
+    while heap:
+        d, u = pop(heap)
+        if d != dist[u]:
+            continue
+        if u in targets:
+            remaining -= 1
+        for v, w in adj[u]:
+            nd = d + w
+            if is_sink[v]:
+                if v in sink_targets and nd < sink_best[v]:
+                    sink_best[v] = nd
+                    sink_touched.append(v)
+                    push(sheap, (nd, v))
+            elif nd < dist[v]:
+                dist[v] = nd
+                touched.append(v)
+                push(heap, (nd, v))
+        main_min = heap[0][0] if heap else INF
+        while sheap and sheap[0][0] <= main_min:
+            b, t = pop(sheap)
+            if b == sink_best[t] and t not in settled_sink:
+                settled_sink.add(t)
+                rem_sink -= 1
+        if remaining == 0 and rem_sink == 0:
+            return
+
+
+def _dijkstra_pack_sink(adj, dist, touched, sink_best, sink_touched,
+                       is_sink, src, targets, sink_targets, shift):
+    """Packed-key version of _dijkstra_heap_sink."""
+    mask = (1 << shift) - 1
+    remaining = len(targets)
+    rem_sink = len(sink_targets)
+    dist[src] = 0
+    touched.append(src)
+    heap = [src]
+    sheap = []
+    settled_sink = set()
+    push = heappush
+    pop = heappop
+    while heap:
+        x = pop(heap)
+        d = x >> shift
+        u = x & mask
+        if d != dist[u]:
+            continue
+        if u in targets:
+            remaining -= 1
+        for v, w in adj[u]:
+            nd = d + w
+            if is_sink[v]:
+                if v in sink_targets and nd < sink_best[v]:
+                    sink_best[v] = nd
+                    sink_touched.append(v)
+                    push(sheap, (nd, v))
+            elif nd < dist[v]:
+                dist[v] = nd
+                touched.append(v)
+                push(heap, (nd << shift) | v)
+        main_min = heap[0] >> shift if heap else INF
+        while sheap and sheap[0][0] <= main_min:
+            b, t = pop(sheap)
+            if b == sink_best[t] and t not in settled_sink:
+                settled_sink.add(t)
+                rem_sink -= 1
+        if remaining == 0 and rem_sink == 0:
+            return
 
 
 def _dijkstra_dial(adj, dist, touched, src, targets, max_w):
@@ -70,6 +183,10 @@ def _dijkstra_dial(adj, dist, touched, src, targets, max_w):
 
 
 def main():
+    # The cyclic GC only costs time here: every structure we build is a
+    # tree of lists/tuples/ints with no reference cycles, and refcounting
+    # frees it.  Disabling it is worth ~7% of total CPU.
+    gc.disable()
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = os.listdir(in_dir)[0]
@@ -108,6 +225,23 @@ def main():
                 lst.append((t, i))
         dist = [INF] * n
         touched = []
+        sink_best = [INF] * n
+        sink_touched = []
+        is_sink = bytearray(n)
+        for u in range(n):
+            if not adj[u]:
+                is_sink[u] = 1
+        # Sink-exclusion only pays when sinks are a large share of the
+        # graph (a fan-out test); below ~20% the bookkeeping costs more
+        # than the heap entries it saves.
+        use_sink = sum(is_sink) * 5 >= n
+        # Packed heap only when each source explores a big region (few
+        # sources: total reach is capped at 160k, so many sources means
+        # small regions where tuple keys are cheaper) AND the packed key
+        # stays a short int; otherwise plain tuples.
+        shift = max(1, (n - 1).bit_length())
+        use_pack = (len(by_src) <= 32
+                    and (max_w * (n - 1)).bit_length() + shift <= 52)
         use_dial = max_w <= DIAL_MAX_W
         for s, qlist in by_src.items():
             targets = set(map(itemgetter(0), qlist))
@@ -116,16 +250,44 @@ def main():
                 for _, i in qlist:
                     ans[i] = 0
                 continue
-            if use_dial:
+            if is_sink[s]:
+                # A source with no outgoing edges reaches only itself.
+                for t, i in qlist:
+                    ans[i] = 0 if t == s else -1
+                continue
+            sink_targets = set()
+            if use_sink and not use_dial:
+                sink_targets = {t for t in targets if is_sink[t]}
+            if sink_targets:
+                internal_targets = targets - sink_targets
+                if use_pack:
+                    _dijkstra_pack_sink(adj, dist, touched, sink_best,
+                                        sink_touched, is_sink, s,
+                                        internal_targets, sink_targets, shift)
+                else:
+                    _dijkstra_heap_sink(adj, dist, touched, sink_best,
+                                        sink_touched, is_sink, s,
+                                        internal_targets, sink_targets)
+            elif use_dial:
                 _dijkstra_dial(adj, dist, touched, s, targets, max_w)
+            elif use_pack:
+                _dijkstra_pack(adj, dist, touched, s, targets, shift)
             else:
                 _dijkstra_heap(adj, dist, touched, s, targets)
-            for t, i in qlist:
-                d = dist[t]
-                ans[i] = d if d != INF else -1
+            if sink_targets:
+                for t, i in qlist:
+                    d = sink_best[t] if t in sink_targets else dist[t]
+                    ans[i] = d if d != INF else -1
+            else:
+                for t, i in qlist:
+                    d = dist[t]
+                    ans[i] = d if d != INF else -1
             for v in touched:
                 dist[v] = INF
             del touched[:]
+            for v in sink_touched:
+                sink_best[v] = INF
+            del sink_touched[:]
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, stem + ".out"), "w") as f:
         f.write("\n".join(map(str, ans)))
